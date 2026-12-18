@@ -1851,7 +1851,9 @@ class AnnotationResumeTracker:
 # Context Window Configuration Helper
 # =============================================================================
 
-def _ask_context_window_config(cli, selected_prompts: List[Dict]) -> Dict[str, Any]:
+def _ask_context_window_config(
+    cli, selected_prompts: List[Dict], available_columns: Optional[List[str]] = None
+) -> Dict[str, Any]:
     """
     Ask user about context window configuration after prompt selection.
 
@@ -1864,6 +1866,8 @@ def _ask_context_window_config(cli, selected_prompts: List[Dict]) -> Dict[str, A
         CLI instance for user interaction
     selected_prompts : List[Dict]
         List of selected prompt configurations
+    available_columns : list of str, optional
+        Source columns for grouping and ordering neighboring sentences.
 
     Returns
     -------
@@ -1872,6 +1876,7 @@ def _ask_context_window_config(cli, selected_prompts: List[Dict]) -> Dict[str, A
         - enabled: bool
         - sentences_before: int
         - sentences_after: int
+        - document_id_column, sentence_order_column: optional source column names
         - labels_translated: bool
         - target_language: str or None
         - labels: dict or None
@@ -1921,10 +1926,24 @@ def _ask_context_window_config(cli, selected_prompts: List[Dict]) -> Dict[str, A
             'labels': None
         }
 
+    grouping = {}
+    columns = list(dict.fromkeys(available_columns or []))
+    if len(columns) >= 2 and Confirm.ask(
+        "Keep context within each document?", default=False
+    ):
+        document = Prompt.ask("Document ID column", choices=columns)
+        order = Prompt.ask(
+            "Sentence order column (integer within each document)",
+            choices=[col for col in columns if col != document],
+        )
+        grouping = {"document_id_column": document, "sentence_order_column": order}
+        cli.console.print(f"[dim]Context grouped by {document}, ordered by {order}[/dim]")
+
     cli.console.print(f"[green]Context window configured: {sentences_before} sentences before, {sentences_after} sentences after[/green]")
 
     return {
         'enabled': True,
+        **grouping,
         'sentences_before': sentences_before,
         'sentences_after': sentences_after,
         'labels_translated': False,  # Will be set during annotation
@@ -3673,7 +3692,7 @@ def run_annotator_workflow(cli, session_id: str = None, session_dirs: Optional[D
             lang_column = potential_lang_cols[0]  # Use first one if found
 
     # Context Window Configuration - ask after prompt selection
-    context_window_config = _ask_context_window_config(cli, selected_prompts)
+    context_window_config = _ask_context_window_config(cli, selected_prompts, available_columns)
     metadata_processing_config['context_window_config'] = context_window_config
 
     # Multi-prompt prefix configuration (if needed)
@@ -5742,7 +5761,7 @@ def run_factory_workflow(cli, session_id: str = None, session_dirs: Optional[Dic
             lang_column = potential_lang_cols[0]  # Use first one if found
 
     # Context Window Configuration - ask after prompt selection
-    context_window_config = _ask_context_window_config(cli, selected_prompts)
+    context_window_config = _ask_context_window_config(cli, selected_prompts, available_columns)
     factory_metadata_state['processing_configuration']['context_window_config'] = context_window_config
 
     # Multi-prompt prefix configuration (if needed)
@@ -7278,11 +7297,14 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
         metadata_root = session_dirs['metadata'] / dataset_folder
         metadata_root.mkdir(parents=True, exist_ok=True)
 
-    # Check if resuming
+    # Reconstruct sparse CSVs in source order before computing counts.
+    csv_resume = None
     if action_mode == 'resume':
         # Try to find the output file
         original_output = Path(output_config.get('output_path', ''))
 
+        if data_format == 'csv' and not original_output.is_file():
+            raise AnnotationCancelled(f"Missing CSV checkpoint: {original_output}")
         if not original_output.exists():
             cli.console.print(f"\n[yellow][!] Output file not found: {original_output}[/yellow]")
             cli.console.print("[yellow]Switching to relaunch mode (fresh annotation)[/yellow]")
@@ -7294,7 +7316,13 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
             import pandas as pd
             try:
                 if data_format == 'csv':
-                    df_output = pd.read_csv(original_output)
+                    from ..annotators.llm_annotator import LLMAnnotator
+                    csv_resume = LLMAnnotator(settings=cli.settings).restore_csv_checkpoint(
+                        data_path, original_output, identifier_column,
+                        data_source.get('text_column', 'text'),
+                        context_config=proc_config.get('context_window_config'),
+                    )
+                    df_output = csv_resume
                 elif data_format in ['excel', 'xlsx']:
                     df_output = pd.read_excel(original_output)
                 elif data_format == 'parquet':
@@ -7340,7 +7368,7 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                         (df_output['annotation'].astype(str).str.strip() != '') &
                         (df_output['annotation'].astype(str) != 'nan')
                     )
-                    annotated_count = annotated_mask.sum()
+                    annotated_count = int(annotated_mask.sum())
                 else:
                     annotated_count = 0
 
@@ -7356,7 +7384,7 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                 # Get total available rows from source file
                 if data_path.exists():
                     if data_format == 'csv':
-                        total_available = len(pd.read_csv(data_path))
+                        total_available = len(csv_resume)
                     elif data_format in ['excel', 'xlsx']:
                         total_available = len(pd.read_excel(data_path))
                     elif data_format == 'parquet':
@@ -7365,6 +7393,15 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                         total_available = len(df_output)
                 else:
                     total_available = len(df_output)
+
+                # A sparse checkpoint alone cannot supply a document's neighbors.
+                window = proc_config.get('context_window_config') or {}
+                if (window.get('enabled') and window.get('document_id_column')
+                        and (not data_path.is_file() or len(df_output) != total_available)):
+                    raise AnnotationCancelled(
+                        "Document context needs the complete source. Restore the full "
+                        "table with its saved answers before resuming this checkpoint."
+                    )
 
                 # Track progress metadata
                 data_source['available_rows'] = total_available
@@ -7462,6 +7499,8 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                         default=True,
                     )
                     if not continue_resume:
+                        if csv_resume is not None:
+                            return False
                         cli.console.print("[yellow]Switching to relaunch mode (fresh annotation)[/yellow]")
                         action_mode = 'relaunch'
                     else:
@@ -7491,25 +7530,33 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                         metadata['resume_mode'] = True
                         metadata['resume_from_file'] = str(original_output)
                         metadata['already_annotated'] = int(annotated_count)
+                        if target_completed:
+                            progress['requested'] = int(annotated_count) + resume_count
+                            progress['remaining'] = resume_count
                         progress['resume_next'] = resume_count
                         if isinstance(progress.get('remaining'), int):
                             progress['remaining_after_resume'] = max(
                                 progress['remaining'] - resume_count, 0
                             )
 
-                        # Use the previously annotated file as input so we continue seamlessly.
-                        data_path = original_output
-                        data_source['file_path'] = str(original_output)
-                        data_source['file_name'] = original_output.name
-                        resume_ext = original_output.suffix.lower().lstrip('.')
-                        if resume_ext:
-                            if resume_ext in {'xls', 'xlsx'}:
-                                data_format = 'excel'
-                            else:
-                                data_format = resume_ext
-                            data_source['data_format'] = data_format
+                        # A CSV child always retains the original source for future resumes.
+                        if csv_resume is None:
+                            data_path = original_output
+                            data_source['file_path'] = str(original_output)
+                            data_source['file_name'] = original_output.name
+                            resume_ext = original_output.suffix.lower().lstrip('.')
+                            if resume_ext:
+                                if resume_ext in {'xls', 'xlsx'}:
+                                    data_format = 'excel'
+                                else:
+                                    data_format = resume_ext
+                                data_source['data_format'] = data_format
 
+            except AnnotationCancelled:
+                raise
             except Exception as e:
+                if data_format == 'csv':
+                    raise AnnotationCancelled(f"Cannot safely resume CSV: {e}") from e
                 cli.console.print(f"\n[red]Error reading output file: {e}[/red]")
                 cli.console.print("[yellow]Switching to relaunch mode[/yellow]")
                 action_mode = 'relaunch'
@@ -7520,7 +7567,16 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
     safe_model_name = model_config.get('model_name', 'unknown').replace(':', '_').replace('/', '_')
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
 
-    if action_mode == 'resume':
+    if action_mode == 'resume' and csv_resume is not None:
+        # Start in the child's permanent output location. Do not edit the parent,
+        # even if another interruption occurs before the pipeline returns.
+        provider_dir = str(model_config.get('provider', 'ollama')).replace('/', '_')
+        model_dir = sanitize_path_component(safe_model_name, 'model', max_length=32)
+        default_output_path = staging_dir / provider_dir / model_dir / dataset_folder / 'resumed.csv'
+        child_metadata = session_dirs['metadata'] / 'session_state.json'
+        if default_output_path.exists() or child_metadata.exists():
+            raise AnnotationCancelled("CSV resume requires a new session directory")
+    elif action_mode == 'resume':
         output_filename = original_output.name  # Keep same filename
         default_output_path = original_output
     else:
@@ -7667,7 +7723,18 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
     # is set earlier in this function (line ~5678) when the user confirms
     # the resume, but older metadata files from non-resume sessions may not
     # have it, causing skip logic to be silently bypassed.
-    if action_mode == 'resume':
+    if action_mode == 'resume' and csv_resume is not None:
+        # This ordered child already contains the answers. A second skip-by-ID
+        # filter could suppress unprocessed rows sharing an identifier.
+        default_output_path.parent.mkdir(parents=True, exist_ok=True)
+        with default_output_path.open('x', encoding='utf-8-sig', newline='') as seed:
+            csv_resume.to_csv(seed, index=False)
+        pipeline_config.update(
+            resume=True, resume_mode=True, skip_annotated=True,
+            file_path=str(default_output_path), identifier_column=identifier_column,
+            resume_from_file=str(original_output),
+        )
+    elif action_mode == 'resume':
         pipeline_config['resume_mode'] = True
         pipeline_config['resume_from_file'] = metadata.get('resume_from_file', str(data_path))
         pipeline_config['skip_annotated'] = True
@@ -7784,12 +7851,19 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
         resume_metadata['output']['output_path'] = str(default_output_path)
         resume_metadata['resume_mode'] = True
 
-        # Same bounded prefix as the relaunch metadata, for the same 260-character
-        # reason.
-        resume_metadata_filename = f"{dataset_folder}_{safe_model_name}_resume_{timestamp}.json"
-        resume_metadata_path = metadata_root / resume_metadata_filename
+        if csv_resume is not None:
+            # Resume Center discovers this name even if a second run is interrupted.
+            resume_metadata_path = session_dirs['metadata'] / 'session_state.json'
+            resume_metadata['annotation_session']['status'] = 'running'
+            resume_metadata['annotation_progress'] = copy.deepcopy(progress)
+            resume_metadata['annotation_progress'].pop('remaining_after_resume', None)
+            resume_metadata['data_source']['requested_rows'] = progress['requested']
+            resume_metadata.pop('api_key', None)
+        else:
+            resume_metadata_filename = f"{dataset_folder}_{safe_model_name}_resume_{timestamp}.json"
+            resume_metadata_path = metadata_root / resume_metadata_filename
 
-        with open(resume_metadata_path, 'w', encoding='utf-8') as f:
+        with open(resume_metadata_path, 'x' if csv_resume is not None else 'w', encoding='utf-8') as f:
             json.dump(resume_metadata, f, indent=2, ensure_ascii=False)
 
         cli.console.print(f"\n[green][OK] Resume metadata saved[/green]")
@@ -7958,7 +8032,13 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                     _total = len(_df_done)
                     progress_meta = metadata.setdefault('annotation_progress', {})
                     progress_meta['completed'] = _completed
-                    progress_meta['remaining'] = max(_total - _completed, 0)
+                    progress_meta['last_completed'] = _completed
+                    target = progress_meta.get('requested')
+                    if not isinstance(target, int):
+                        target = _total
+                    progress_meta['remaining'] = max(target - _completed, 0)
+                    progress_meta.pop('resume_next', None)
+                    progress_meta.pop('remaining_after_resume', None)
                     progress_meta['available'] = _total
 
                     cli.console.print(f"\n[bold cyan]Overall Progress:[/bold cyan]")
@@ -7966,7 +8046,17 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                     cli.console.print(f"   Remaining: {max(_total - _completed, 0):,}")
 
                     # Persist updated metadata back to the metadata file
-                    if metadata_root is not None:
+                    if action_mode == 'resume' and csv_resume is not None:
+                        resume_metadata['annotation_progress'] = progress_meta
+                        resume_metadata['output']['output_path'] = str(output_file)
+                        resume_metadata['annotation_session']['status'] = (
+                            'running' if progress_meta['remaining'] else 'completed'
+                        )
+                        temp_state = resume_metadata_path.with_suffix('.tmp')
+                        with temp_state.open('x', encoding='utf-8') as _mf:
+                            json.dump(resume_metadata, _mf, indent=2, ensure_ascii=False)
+                        temp_state.replace(resume_metadata_path)
+                    elif metadata_root is not None:
                         # Must match the name written above, bounded prefix included.
                         _meta_update_path = metadata_root / f"{dataset_folder}_{safe_model_name}_metadata_{timestamp}.json"
                         if not _meta_update_path.exists():
@@ -7980,7 +8070,15 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                         except Exception:
                             pass
             except Exception as _prog_err:
+                if action_mode == 'resume' and csv_resume is not None:
+                    raise AnnotationCancelled(
+                        f"Checkpoint saved but completion could not be verified: {_prog_err}"
+                    ) from _prog_err
                 cli.logger.debug(f"Could not update annotation_progress: {_prog_err}")
+
+        if (action_mode == 'resume' and csv_resume is not None
+                and resume_metadata['annotation_progress'].get('remaining')):
+            raise AnnotationCancelled("Some requested rows remain pending in the new checkpoint.")
 
         total_annotated = annotation_results.get('total_annotated', 0)
         status_breakdown = annotation_results.get('status_breakdown')
@@ -8110,6 +8208,8 @@ def execute_from_metadata(cli, metadata: dict, action_mode: str, metadata_file: 
                 provider_folder=provider_folder_resume
             )
 
+    except AnnotationCancelled:
+        raise
     except Exception as exc:
         cli.console.print(f"\n[bold red][FAIL] Annotation failed:[/bold red] {exc}")
         cli.logger.exception("Resume/Relaunch annotation failed")

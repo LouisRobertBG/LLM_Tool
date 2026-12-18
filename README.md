@@ -260,6 +260,31 @@ Your Labeled Data → Train Multiple Models → Benchmark Performance → Deploy
 - Export to Label Studio/Doccano for human review
 - Statistical sample size calculation (95% confidence intervals)
 
+#### Resuming CSV annotations
+
+Keep the original input CSV and the saved results. In **Resume Center**,
+choose the session and select **Resume**. The tool matches saved rows to the
+original input by identifier and text, even when workers finished out of
+order. It keeps nonblank answers and their timings, then processes the
+remaining rows. The new session saves results in the original row order and
+leaves the previous results file intact.
+
+If a saved row cannot be matched unambiguously or two answers conflict for
+the same row, check the input and checkpoint before resuming.
+
+#### Keeping context within a document
+
+In **The Annotator** or **The Annotator Factory**, enable surrounding
+sentences and select **Keep context within each document**. This option is
+off by default. Choose a document ID column and an integer sentence position
+column. Each row needs both values, and positions must be unique within a
+document. Choose the identifier for saving results separately.
+
+For example, with three sentences on either side, sentence 2 gets sentence 1
+and up to sentences 3, 4 and 5 of the same document. Context comes from the
+full input, so a sentence can supply context even if it already has an answer
+or falls outside the selected sample.
+
 ### 🏭 **The Annotator Factory** - End-to-End Pipeline
 
 <p align="center">
